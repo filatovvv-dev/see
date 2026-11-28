@@ -84,6 +84,41 @@ pub enum WorldEvent {
         /// Новая репутация.
         new: Reputation,
     },
+    /// Собран налог.
+    TaxCollected {
+        /// Агент, с которого собран налог.
+        agent: AgentId,
+        /// Вид налога.
+        kind: TaxKind,
+        /// Облагаемая база.
+        gross: u64,
+        /// Фактически собранная сумма.
+        tax: u64,
+    },
+}
+
+/// Ставка налога в базисных пунктах (1/10000). 0 — нет налога, 10000 — 100%.
+pub type TaxRate = u16;
+
+/// Максимальная ставка налога (100%).
+pub const MAX_TAX_RATE: TaxRate = 10_000;
+
+/// Вид налога.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TaxKind {
+    /// Налог на производство (с партии).
+    Production,
+    /// Налог на торговлю (со сделки).
+    Trade,
+}
+
+/// Налоговая политика мира (глобальная для MVP). Налоги — только на бизнес.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaxPolicy {
+    /// Налог на производство, базисные пункты.
+    pub business_tax_bps: TaxRate,
+    /// Налог на торговлю, базисные пункты.
+    pub trade_tax_bps: TaxRate,
 }
 
 /// Репутация агента перед фракцией. Диапазон: `-100..=100`.
@@ -168,7 +203,7 @@ impl From<MarketError> for WorldError {
 }
 
 /// Текущая версия формата сохранения.
-pub const SNAPSHOT_VERSION: u32 = 2;
+pub const SNAPSHOT_VERSION: u32 = 3;
 
 /// Снимок мира для сохранения.
 ///
@@ -211,6 +246,10 @@ pub struct WorldSnapshot {
     /// Хранится списком троек, а не картой: JSON допускает только строковые
     /// ключи, а ключ-кортеж `(AgentId, FactionId)` сериализовать нельзя.
     pub reputation: Vec<(AgentId, FactionId, Reputation)>,
+    /// Казна.
+    pub treasury: u64,
+    /// Налоговая политика.
+    pub tax_policy: TaxPolicy,
 }
 
 /// Мир симуляции: всё состояние и тик-цикл.
@@ -252,6 +291,10 @@ pub struct World {
     pub next_ship_id: u64,
     /// Репутация агентов перед фракциями. Нулевая репутация не хранится.
     pub reputation: BTreeMap<ReputationKey, Reputation>,
+    /// Казна (глобальная для MVP).
+    pub treasury: u64,
+    /// Налоговая политика.
+    pub tax_policy: TaxPolicy,
 }
 
 impl World {
@@ -274,6 +317,8 @@ impl World {
             next_agent_id: 0,
             next_ship_id: 0,
             reputation: BTreeMap::new(),
+            treasury: 0,
+            tax_policy: TaxPolicy::default(),
         }
     }
 
@@ -450,6 +495,60 @@ impl World {
         }
     }
 
+    /// Кредиты агента (0, если агента нет).
+    ///
+    /// Счёт — это `Agent::credits`; отдельной таблицы счетов нет, чтобы не
+    /// дублировать состояние.
+    pub fn credits_of(&self, agent: AgentId) -> u64 {
+        self.agents.get(&agent).map_or(0, |a| a.credits)
+    }
+
+    /// Устанавливает счёт агента (начальный капитал, тесты).
+    /// Несуществующий агент игнорируется.
+    pub fn set_credits(&mut self, agent: AgentId, amount: u64) {
+        if let Some(a) = self.agents.get_mut(&agent) {
+            a.credits = amount;
+        }
+    }
+
+    /// Устанавливает налоговую политику; ставки ограничиваются
+    /// диапазоном `0..=MAX_TAX_RATE`.
+    pub fn set_tax_policy(&mut self, policy: TaxPolicy) {
+        self.tax_policy = TaxPolicy {
+            business_tax_bps: policy.business_tax_bps.min(MAX_TAX_RATE),
+            trade_tax_bps: policy.trade_tax_bps.min(MAX_TAX_RATE),
+        };
+    }
+
+    /// Собирает налог с агента.
+    ///
+    /// `gross` — облагаемая база; `tax = gross · ставка / 10000` (целочисленно,
+    /// с насыщением), но не больше кредитов агента. Сумма списывается с агента
+    /// и зачисляется в казну. Событие `TaxCollected` пишется, только если
+    /// `tax > 0`. Возвращает фактически собранную сумму.
+    pub fn collect_tax(&mut self, agent: AgentId, kind: TaxKind, gross: u64) -> u64 {
+        let rate = match kind {
+            TaxKind::Production => self.tax_policy.business_tax_bps,
+            TaxKind::Trade => self.tax_policy.trade_tax_bps,
+        }
+        .min(MAX_TAX_RATE);
+        let raw_tax = gross.saturating_mul(u64::from(rate)) / u64::from(MAX_TAX_RATE);
+        let available = self.credits_of(agent);
+        let tax = raw_tax.min(available);
+        if tax == 0 {
+            return 0;
+        }
+        self.set_credits(agent, available - tax);
+        self.treasury = self.treasury.saturating_add(tax);
+        self.events.push(WorldEvent::TaxCollected {
+            agent,
+            kind,
+            gross,
+            tax,
+        });
+        tax
+    }
+
     /// Сохраняет мир в JSON-строку.
     pub fn save_to_string(&self) -> Result<String, WorldError> {
         let snapshot = WorldSnapshot {
@@ -473,6 +572,8 @@ impl World {
                 .iter()
                 .map(|(&(agent, faction), &value)| (agent, faction, value))
                 .collect(),
+            treasury: self.treasury,
+            tax_policy: self.tax_policy,
         };
         serde_json::to_string_pretty(&snapshot)
             .map_err(|e| WorldError::SerializeError(e.to_string()))
@@ -516,6 +617,8 @@ impl World {
                     (value != 0).then_some(((agent, faction), value))
                 })
                 .collect(),
+            treasury: snapshot.treasury,
+            tax_policy: snapshot.tax_policy,
         })
     }
 
@@ -1125,7 +1228,7 @@ mod tests {
         let json = w
             .save_to_string()
             .unwrap()
-            .replace("\"version\": 2", "\"version\": 999");
+            .replace("\"version\": 3", "\"version\": 999");
         assert_eq!(
             World::load_from_string(&json).err(),
             Some(WorldError::UnsupportedVersion {
@@ -1260,18 +1363,109 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_version_is_two_and_v1_is_rejected() {
-        assert_eq!(SNAPSHOT_VERSION, 2);
+    fn snapshot_version_is_three_and_v2_is_rejected() {
+        assert_eq!(SNAPSHOT_VERSION, 3);
         let json = World::new(1)
             .save_to_string()
             .unwrap()
-            .replace("\"version\": 2", "\"version\": 1");
+            .replace("\"version\": 3", "\"version\": 2");
         assert_eq!(
             World::load_from_string(&json).err(),
             Some(WorldError::UnsupportedVersion {
-                found: 1,
-                expected: 2
+                found: 2,
+                expected: 3
             })
         );
+    }
+
+    fn taxed_world(credits: u64, bps: TaxRate) -> (World, AgentId) {
+        let mut w = World::new(1);
+        let id = w.spawn_agent(agent());
+        w.set_credits(id, credits);
+        w.set_tax_policy(TaxPolicy {
+            business_tax_bps: bps,
+            trade_tax_bps: 0,
+        });
+        (w, id)
+    }
+
+    #[test]
+    fn credits_default_to_zero() {
+        let w = World::new(1);
+        assert_eq!(w.credits_of(AgentId(99)), 0);
+    }
+
+    #[test]
+    fn set_credits_and_collect_tax() {
+        let (mut w, id) = taxed_world(1000, 1000);
+        assert_eq!(w.collect_tax(id, TaxKind::Production, 1000), 100);
+        assert_eq!(w.credits_of(id), 900);
+        assert_eq!(w.treasury, 100);
+        assert_eq!(
+            w.events,
+            vec![WorldEvent::TaxCollected {
+                agent: id,
+                kind: TaxKind::Production,
+                gross: 1000,
+                tax: 100
+            }]
+        );
+    }
+
+    #[test]
+    fn collect_tax_does_not_exceed_credits() {
+        let (mut w, id) = taxed_world(50, 10_000);
+        assert_eq!(w.collect_tax(id, TaxKind::Production, 100), 50);
+        assert_eq!(w.credits_of(id), 0);
+        assert_eq!(w.treasury, 50);
+    }
+
+    #[test]
+    fn zero_tax_produces_no_event() {
+        let (mut w, id) = taxed_world(1000, 0);
+        assert_eq!(w.collect_tax(id, TaxKind::Production, 1000), 0);
+        assert_eq!(w.collect_tax(id, TaxKind::Trade, 1000), 0);
+        assert_eq!(w.collect_tax(AgentId(99), TaxKind::Production, 1000), 0);
+        assert_eq!(w.credits_of(id), 1000);
+        assert_eq!(w.treasury, 0);
+        assert!(w.events.is_empty());
+    }
+
+    #[test]
+    fn set_tax_policy_clamps() {
+        let mut w = World::new(1);
+        w.set_tax_policy(TaxPolicy {
+            business_tax_bps: 20_000,
+            trade_tax_bps: u16::MAX,
+        });
+        assert_eq!(w.tax_policy.business_tax_bps, 10_000);
+        assert_eq!(w.tax_policy.trade_tax_bps, MAX_TAX_RATE);
+    }
+
+    #[test]
+    fn collect_tax_uses_kind_rate_and_does_not_overflow() {
+        let mut w = World::new(1);
+        let id = w.spawn_agent(agent());
+        w.set_credits(id, u64::MAX);
+        w.set_tax_policy(TaxPolicy {
+            business_tax_bps: 0,
+            trade_tax_bps: 500,
+        });
+        assert_eq!(w.collect_tax(id, TaxKind::Production, u64::MAX), 0);
+        // gross * rate насыщается до u64::MAX, затем делится на 10000.
+        let tax = w.collect_tax(id, TaxKind::Trade, u64::MAX);
+        assert_eq!(tax, u64::MAX / 10_000);
+        assert_eq!(w.credits_of(id), u64::MAX - tax);
+    }
+
+    #[test]
+    fn save_load_preserves_credits_treasury_policy() {
+        let (mut w, id) = taxed_world(1000, 2500);
+        w.collect_tax(id, TaxKind::Production, 400);
+        let loaded = World::load_from_string(&w.save_to_string().unwrap()).unwrap();
+        assert_eq!(loaded.credits_of(id), 900);
+        assert_eq!(loaded.treasury, 100);
+        assert_eq!(loaded.tax_policy, w.tax_policy);
+        assert_eq!(loaded.events, w.events);
     }
 }
