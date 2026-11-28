@@ -316,6 +316,27 @@ impl SimBridge {
             .collect()
     }
 
+    /// Строки репутации для UI: для каждого агента и фракции с ненулевой
+    /// репутацией — `Агент N → Фракция «Имя»: +50`.
+    ///
+    /// Порядок: по `AgentId`, затем по `FactionId`. Для незарегистрированной
+    /// фракции вместо имени подставляется `Фракция <id>`. Мир не меняется.
+    pub fn reputation_lines(&self) -> Vec<String> {
+        self.world
+            .reputation
+            .iter()
+            .map(|(&(agent, faction), &value)| {
+                let name = self
+                    .world
+                    .factions
+                    .get(faction)
+                    .map(|f| f.name.clone())
+                    .unwrap_or_else(|| format!("Фракция {}", faction.0));
+                format!("Агент {} → Фракция «{}»: {:+}", agent.0, name, value)
+            })
+            .collect()
+    }
+
     /// Генерирует сцену через `narrative` (заглушка `MockLlmClient`, без
     /// сети) и сохраняет её в `last_scene`.
     ///
@@ -610,5 +631,34 @@ mod tests {
         assert_eq!(system_color(SystemId(0)), system_color(SystemId(6)));
         assert_ne!(system_color(SystemId(0)), system_color(SystemId(1)));
         assert_eq!(planet_color(0), planet_color(3));
+    }
+
+    #[test]
+    fn reputation_lines_empty_when_no_reputation() {
+        assert!(SimBridge::new(42, 3).reputation_lines().is_empty());
+    }
+
+    #[test]
+    fn reputation_lines_formats_nonzero_entries() {
+        use sim_core::character::FactionId;
+        use sim_core::factions::{Faction, FactionKind};
+
+        let mut b = SimBridge::new(42, 2);
+        b.world
+            .factions
+            .register(Faction::new(FactionId(1), "Альфа", FactionKind::State))
+            .unwrap();
+        b.world.set_reputation(AgentId(1), FactionId(1), -30);
+        b.world.set_reputation(AgentId(0), FactionId(1), 50);
+        b.world.set_reputation(AgentId(0), FactionId(7), 5);
+        b.world.set_reputation(AgentId(0), FactionId(9), 0);
+        assert_eq!(
+            b.reputation_lines(),
+            vec![
+                "Агент 0 → Фракция «Альфа»: +50".to_string(),
+                "Агент 0 → Фракция «Фракция 7»: +5".to_string(),
+                "Агент 1 → Фракция «Альфа»: -30".to_string(),
+            ]
+        );
     }
 }
