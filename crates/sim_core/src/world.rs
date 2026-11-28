@@ -203,7 +203,7 @@ impl From<MarketError> for WorldError {
 }
 
 /// Текущая версия формата сохранения.
-pub const SNAPSHOT_VERSION: u32 = 3;
+pub const SNAPSHOT_VERSION: u32 = 4;
 
 /// Снимок мира для сохранения.
 ///
@@ -250,6 +250,8 @@ pub struct WorldSnapshot {
     pub treasury: u64,
     /// Налоговая политика.
     pub tax_policy: TaxPolicy,
+    /// Владельцы ордеров: `(система, order_id, агент)`.
+    pub order_owners: Vec<(SystemId, u64, AgentId)>,
 }
 
 /// Мир симуляции: всё состояние и тик-цикл.
@@ -295,6 +297,9 @@ pub struct World {
     pub treasury: u64,
     /// Налоговая политика.
     pub tax_policy: TaxPolicy,
+    /// Владельцы ордеров по ключу `(система, order_id)`. Нужны, чтобы знать,
+    /// с кого брать налог на торговлю: в `MarketOrder` владельца нет.
+    pub order_owners: BTreeMap<(SystemId, u64), AgentId>,
 }
 
 impl World {
@@ -318,6 +323,7 @@ impl World {
             next_ship_id: 0,
             reputation: BTreeMap::new(),
             treasury: 0,
+            order_owners: BTreeMap::new(),
             tax_policy: TaxPolicy::default(),
         }
     }
@@ -407,6 +413,29 @@ impl World {
             .get_mut(&system)
             .ok_or(WorldError::MarketNotFound(system))?;
         market.place_order(order)?;
+        // Анонимный ордер не должен наследовать владельца прежнего ордера с
+        // тем же идентификатором.
+        self.order_owners.remove(&(system, order.order_id));
+        Ok(())
+    }
+
+    /// Выставляет ордер на рынке системы от имени агента.
+    ///
+    /// Владелец запоминается, чтобы с продавца можно было удержать налог на
+    /// торговлю при исполнении сделки. Идентификатор ордера должен быть
+    /// уникален в пределах рынка.
+    pub fn submit_order_for(
+        &mut self,
+        agent: AgentId,
+        system: SystemId,
+        order: MarketOrder,
+    ) -> Result<(), WorldError> {
+        if !self.agents.contains_key(&agent) {
+            return Err(WorldError::AgentNotFound(agent));
+        }
+        let order_id = order.order_id;
+        self.submit_order(system, order)?;
+        self.order_owners.insert((system, order_id), agent);
         Ok(())
     }
 
@@ -572,6 +601,11 @@ impl World {
                 .iter()
                 .map(|(&(agent, faction), &value)| (agent, faction, value))
                 .collect(),
+            order_owners: self
+                .order_owners
+                .iter()
+                .map(|(&(system, order_id), &agent)| (system, order_id, agent))
+                .collect(),
             treasury: self.treasury,
             tax_policy: self.tax_policy,
         };
@@ -617,6 +651,11 @@ impl World {
                     (value != 0).then_some(((agent, faction), value))
                 })
                 .collect(),
+            order_owners: snapshot
+                .order_owners
+                .into_iter()
+                .map(|(system, order_id, agent)| ((system, order_id), agent))
+                .collect(),
             treasury: snapshot.treasury,
             tax_policy: snapshot.tax_policy,
         })
@@ -635,24 +674,57 @@ impl World {
         Self::load_from_string(&json)
     }
 
-    /// Завершает готовые партии и складывает продукцию на склад агента.
+    /// Стоимость партии: выпуск, оценённый по последней цене рынка в системе
+    /// агента. Нет рынка или цены — стоимость 0 (налог не берётся).
+    fn batch_value(&self, agent: AgentId, batch: &CompletedBatch) -> u64 {
+        let Some(market) = self
+            .agents
+            .get(&agent)
+            .and_then(|a| self.markets.get(&a.location))
+        else {
+            return 0;
+        };
+        batch.outputs.iter().fold(0u64, |sum, (&item, &qty)| {
+            let price = market.last_price(item).unwrap_or(0);
+            sum.saturating_add(qty.saturating_mul(price))
+        })
+    }
+
+    /// Завершает готовые партии, складывает продукцию на склад агента и
+    /// удерживает налог на производство.
     fn run_production(&mut self) {
         let now = self.time.tick;
+        let mut completed = Vec::new();
         for (&agent, queue) in self.production_queues.iter_mut() {
             for batch in queue.tick(now) {
                 apply_batch(&batch, self.cargo.entry(agent).or_default());
-                self.events
-                    .push(WorldEvent::ProductionCompleted { agent, batch });
+                completed.push((agent, batch));
             }
+        }
+        for (agent, batch) in completed {
+            let gross = self.batch_value(agent, &batch);
+            self.events
+                .push(WorldEvent::ProductionCompleted { agent, batch });
+            self.collect_tax(agent, TaxKind::Production, gross);
         }
     }
 
-    /// Сводит ордера на всех рынках.
+    /// Сводит ордера на всех рынках, фиксирует цену сделки и удерживает налог
+    /// на торговлю с продавца (если известен владелец его ордера).
     fn run_market(&mut self) {
+        let mut trades = Vec::new();
         for (&market, m) in self.markets.iter_mut() {
             for trade in m.match_orders() {
-                self.events
-                    .push(WorldEvent::TradeExecuted { market, trade });
+                m.record_price(trade.item, trade.price);
+                trades.push((market, trade));
+            }
+        }
+        for (market, trade) in trades {
+            self.events
+                .push(WorldEvent::TradeExecuted { market, trade });
+            if let Some(&seller) = self.order_owners.get(&(market, trade.seller_order_id)) {
+                let gross = trade.price.saturating_mul(trade.quantity);
+                self.collect_tax(seller, TaxKind::Trade, gross);
             }
         }
     }
@@ -1228,7 +1300,7 @@ mod tests {
         let json = w
             .save_to_string()
             .unwrap()
-            .replace("\"version\": 3", "\"version\": 999");
+            .replace("\"version\": 4", "\"version\": 999");
         assert_eq!(
             World::load_from_string(&json).err(),
             Some(WorldError::UnsupportedVersion {
@@ -1363,19 +1435,236 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_version_is_three_and_v2_is_rejected() {
-        assert_eq!(SNAPSHOT_VERSION, 3);
+    fn snapshot_version_is_four_and_v3_is_rejected() {
+        assert_eq!(SNAPSHOT_VERSION, 4);
         let json = World::new(1)
             .save_to_string()
             .unwrap()
-            .replace("\"version\": 3", "\"version\": 2");
+            .replace("\"version\": 4", "\"version\": 3");
         assert_eq!(
             World::load_from_string(&json).err(),
             Some(WorldError::UnsupportedVersion {
-                found: 2,
-                expected: 3
+                found: 3,
+                expected: 4
             })
         );
+    }
+
+    fn sell_buy(w: &mut World, seller: AgentId, buyer: AgentId, price: u64, qty: u64) {
+        let mk = |order_id, is_buy| MarketOrder {
+            order_id,
+            item: ItemId(1),
+            price,
+            quantity: qty,
+            is_buy,
+        };
+        w.submit_order_for(seller, SystemId(1), mk(1, false))
+            .unwrap();
+        w.submit_order_for(buyer, SystemId(1), mk(2, true)).unwrap();
+    }
+
+    #[test]
+    fn tax_on_production() {
+        let mut w = World::new(1);
+        let id = w.spawn_agent(agent());
+        w.create_market(SystemId(1));
+        w.markets
+            .get_mut(&SystemId(1))
+            .unwrap()
+            .record_price(ItemId(7), 10);
+        w.set_tax_policy(TaxPolicy {
+            business_tax_bps: 1000,
+            trade_tax_bps: 0,
+        });
+        w.enqueue_production(id, recipe(1), 1).unwrap();
+        w.tick();
+        // Выпуск 3 шт. по 10 = 30; налог 10% = 3.
+        assert_eq!(w.credits_of(id), 97);
+        assert_eq!(w.treasury, 3);
+        assert_eq!(
+            count(&w, |e| matches!(
+                e,
+                WorldEvent::TaxCollected {
+                    kind: TaxKind::Production,
+                    gross: 30,
+                    tax: 3,
+                    ..
+                }
+            )),
+            1
+        );
+    }
+
+    #[test]
+    fn production_without_known_price_is_not_taxed() {
+        let mut w = World::new(1);
+        let id = w.spawn_agent(agent());
+        w.create_market(SystemId(1));
+        w.set_tax_policy(TaxPolicy {
+            business_tax_bps: 10_000,
+            trade_tax_bps: 0,
+        });
+        w.enqueue_production(id, recipe(1), 1).unwrap();
+        w.tick();
+        assert_eq!(w.credits_of(id), 100);
+        assert_eq!(w.treasury, 0);
+    }
+
+    #[test]
+    fn tax_on_trade() {
+        let mut w = World::new(1);
+        let seller = w.spawn_agent(agent());
+        let buyer = w.spawn_agent(agent());
+        w.create_market(SystemId(1));
+        w.set_tax_policy(TaxPolicy {
+            business_tax_bps: 0,
+            trade_tax_bps: 1000,
+        });
+        sell_buy(&mut w, seller, buyer, 10, 5);
+        w.tick();
+        // gross = 10 * 5 = 50; налог 10% = 5 с продавца.
+        assert_eq!(w.credits_of(seller), 95);
+        assert_eq!(w.credits_of(buyer), 100);
+        assert_eq!(w.treasury, 5);
+        assert_eq!(
+            count(&w, |e| matches!(
+                e,
+                WorldEvent::TaxCollected {
+                    kind: TaxKind::Trade,
+                    gross: 50,
+                    tax: 5,
+                    ..
+                }
+            )),
+            1
+        );
+        // Цена сделки зафиксирована на рынке.
+        assert_eq!(w.markets[&SystemId(1)].last_price(ItemId(1)), Some(10));
+    }
+
+    #[test]
+    fn anonymous_trade_is_not_taxed() {
+        let mut w = World::new(1);
+        w.create_market(SystemId(1));
+        w.set_tax_policy(TaxPolicy {
+            business_tax_bps: 0,
+            trade_tax_bps: 10_000,
+        });
+        for (order_id, is_buy) in [(1, false), (2, true)] {
+            w.submit_order(
+                SystemId(1),
+                MarketOrder {
+                    order_id,
+                    item: ItemId(1),
+                    price: 10,
+                    quantity: 1,
+                    is_buy,
+                },
+            )
+            .unwrap();
+        }
+        w.tick();
+        assert_eq!(w.treasury, 0);
+        assert_eq!(
+            count(&w, |e| matches!(e, WorldEvent::TaxCollected { .. })),
+            0
+        );
+    }
+
+    #[test]
+    fn treasury_grows() {
+        let mut w = World::new(1);
+        let seller = w.spawn_agent(agent());
+        let buyer = w.spawn_agent(agent());
+        w.create_market(SystemId(1));
+        w.set_tax_policy(TaxPolicy {
+            business_tax_bps: 0,
+            trade_tax_bps: 1000,
+        });
+        sell_buy(&mut w, seller, buyer, 10, 5);
+        w.tick();
+        let first = w.treasury;
+        assert!(first > 0);
+        // Второй обмен: новые идентификаторы ордеров.
+        for (order_id, is_buy) in [(3, false), (4, true)] {
+            let order = MarketOrder {
+                order_id,
+                item: ItemId(1),
+                price: 20,
+                quantity: 5,
+                is_buy,
+            };
+            let who = if is_buy { buyer } else { seller };
+            w.submit_order_for(who, SystemId(1), order).unwrap();
+        }
+        w.tick();
+        assert!(w.treasury > first);
+        assert_eq!(w.treasury, 5 + 10);
+        assert_eq!(w.credits_of(seller), 100 - 15);
+    }
+
+    #[test]
+    fn no_tax_without_policy() {
+        let mut w = World::new(1);
+        let seller = w.spawn_agent(agent());
+        let buyer = w.spawn_agent(agent());
+        w.create_market(SystemId(1));
+        w.markets
+            .get_mut(&SystemId(1))
+            .unwrap()
+            .record_price(ItemId(7), 10);
+        w.enqueue_production(seller, recipe(1), 1).unwrap();
+        sell_buy(&mut w, seller, buyer, 10, 5);
+        w.tick();
+        assert_eq!(w.treasury, 0);
+        assert_eq!(w.credits_of(seller), 100);
+        assert_eq!(
+            count(&w, |e| matches!(e, WorldEvent::TaxCollected { .. })),
+            0
+        );
+    }
+
+    #[test]
+    fn submit_order_for_unknown_agent_fails_and_anonymous_clears_owner() {
+        let mut w = World::new(1);
+        w.create_market(SystemId(1));
+        let order = MarketOrder {
+            order_id: 1,
+            item: ItemId(1),
+            price: 10,
+            quantity: 1,
+            is_buy: false,
+        };
+        assert_eq!(
+            w.submit_order_for(AgentId(5), SystemId(1), order),
+            Err(WorldError::AgentNotFound(AgentId(5)))
+        );
+        let id = w.spawn_agent(agent());
+        w.submit_order_for(id, SystemId(1), order).unwrap();
+        assert_eq!(w.order_owners.get(&(SystemId(1), 1)), Some(&id));
+        w.submit_order(SystemId(1), order).unwrap();
+        assert!(w.order_owners.is_empty());
+    }
+
+    #[test]
+    fn save_load_preserves_order_owners() {
+        let mut w = World::new(1);
+        let id = w.spawn_agent(agent());
+        w.create_market(SystemId(1));
+        w.submit_order_for(
+            id,
+            SystemId(1),
+            MarketOrder {
+                order_id: 7,
+                item: ItemId(1),
+                price: 10,
+                quantity: 1,
+                is_buy: false,
+            },
+        )
+        .unwrap();
+        let loaded = World::load_from_string(&w.save_to_string().unwrap()).unwrap();
+        assert_eq!(loaded.order_owners, w.order_owners);
     }
 
     fn taxed_world(credits: u64, bps: TaxRate) -> (World, AgentId) {
