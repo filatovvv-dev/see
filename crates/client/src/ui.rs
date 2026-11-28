@@ -12,6 +12,9 @@ const SHOWN_EVENTS: usize = 3;
 /// `crates/client/assets`).
 pub const FONT_PATH: &str = "fonts/NotoSans-Regular.ttf";
 
+/// Максимум строк репутации в UI.
+const SHOWN_REPUTATION: usize = 10;
+
 /// Максимум символов сцены в UI.
 const SCENE_MAX_CHARS: usize = 200;
 
@@ -40,7 +43,8 @@ pub fn setup_ui(mut commands: Commands, asset_server: Res<AssetServer>) {
     ));
 }
 
-/// Обновляет текст: тик, агенты, скорость, пауза, последние события.
+/// Обновляет текст: тик, агенты, скорость, пауза, последние события,
+/// репутация и последняя сцена.
 pub fn update_ui(sim: Res<SimResource>, mut query: Query<&mut Text, With<InfoText>>) {
     let bridge = &sim.0;
     let events = bridge.recent_events(SHOWN_EVENTS);
@@ -54,6 +58,17 @@ pub fn update_ui(sim: Res<SimResource>, mut query: Query<&mut Text, With<InfoTex
     );
     for event in events.into_iter().skip(skip) {
         text.push_str(&format!("\n  {event:?}"));
+    }
+    let rep_lines = bridge.reputation_lines();
+    if !rep_lines.is_empty() {
+        text.push_str("\n\nРепутация:");
+        let total = rep_lines.len();
+        for line in rep_lines.into_iter().take(SHOWN_REPUTATION) {
+            text.push_str(&format!("\n {line}"));
+        }
+        if total > SHOWN_REPUTATION {
+            text.push_str("\n …");
+        }
     }
     if let Some(scene) = &bridge.last_scene {
         let shown: String = scene.chars().take(SCENE_MAX_CHARS).collect();
