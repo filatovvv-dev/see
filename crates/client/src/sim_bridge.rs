@@ -8,7 +8,9 @@ use std::f32::consts::TAU;
 
 use narrative::NarrativeEngine;
 use narrative::llm_adapter::MockLlmClient;
+use sim_core::character::FactionId;
 use sim_core::entities::{Agent, AgentId, Cargo, Ship, ShipId, SystemId};
+use sim_core::factions::{Faction, FactionKind};
 use sim_core::world::{World, WorldEvent};
 
 /// Тиков в секунду реального времени (при `speed = 1.0`).
@@ -57,6 +59,13 @@ const PLANET_PALETTE: [[f32; 4]; 3] = [
     [0.70, 0.60, 0.45, 1.0],
     [0.45, 0.65, 0.75, 1.0],
     [0.75, 0.50, 0.50, 1.0],
+];
+
+/// Демо-фракции (имена из `lore-bible.md`, раздел 3): идентификатор, имя, вид.
+const DEMO_FACTIONS: [(u64, &str, FactionKind); 3] = [
+    (1, "Орион-Верфь", FactionKind::Corporation),
+    (2, "Траскский Пакт", FactionKind::Movement),
+    (3, "Гильдия Свободных Торговцев", FactionKind::Movement),
 ];
 
 /// Палитра агентов (RGBA), выбор по `AgentId % 8`.
@@ -121,6 +130,8 @@ pub struct SimBridge {
     pub generation: u64,
     /// Последняя сгенерированная сцена (для UI). В сохранение не входит.
     pub last_scene: Option<String>,
+    /// Счётчик циклов демо-репутации (для клавиши R).
+    rep_cycle: u32,
 }
 
 impl SimBridge {
@@ -148,6 +159,7 @@ impl SimBridge {
             accumulator: 0.0,
             generation: 1,
             last_scene: None,
+            rep_cycle: 0,
         }
     }
 
@@ -314,6 +326,45 @@ impl SimBridge {
                 ))
             })
             .collect()
+    }
+
+    /// Добавляет 3 демо-фракции и детерминированную репутацию каждого агента
+    /// перед каждой из них. Время, агенты и корабли не меняются.
+    ///
+    /// Вызывается после [`SimBridge::new`]: сам `new` репутацию не создаёт.
+    pub fn with_demo_reputation(mut self) -> Self {
+        for (id, name, kind) in DEMO_FACTIONS {
+            // Фракции новые; при повторном вызове дубликат просто пропускается.
+            let _ = self
+                .world
+                .factions
+                .register(Faction::new(FactionId(id), name, kind));
+        }
+        let agents: Vec<AgentId> = self.world.agents.keys().copied().collect();
+        for (ai, agent) in agents.into_iter().enumerate() {
+            for (fi, (faction_id, _, _)) in DEMO_FACTIONS.iter().enumerate() {
+                let value = (ai as i64 * 37 + fi as i64 * 13).rem_euclid(201) - 100;
+                self.world
+                    .set_reputation(agent, FactionId(*faction_id), value as i32);
+            }
+        }
+        self
+    }
+
+    /// Пересчитывает демо-репутацию (клавиша R): увеличивает `rep_cycle` и
+    /// сдвигает репутацию каждого агента перед каждой демо-фракцией на
+    /// детерминированную дельту `-20..=20`.
+    pub fn demo_cycle_reputation(&mut self) {
+        self.rep_cycle = self.rep_cycle.wrapping_add(1);
+        let agents: Vec<AgentId> = self.world.agents.keys().copied().collect();
+        for (ai, agent) in agents.into_iter().enumerate() {
+            for (fi, (faction_id, _, _)) in DEMO_FACTIONS.iter().enumerate() {
+                let raw = i64::from(self.rep_cycle) * 7 + ai as i64 * 3 + fi as i64 * 5;
+                let delta = raw.rem_euclid(40) - 20;
+                self.world
+                    .adjust_reputation(agent, FactionId(*faction_id), delta as i32);
+            }
+        }
     }
 
     /// Строки репутации для UI: для каждого агента и фракции с ненулевой
@@ -660,5 +711,53 @@ mod tests {
                 "Агент 1 → Фракция «Альфа»: -30".to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn with_demo_reputation_produces_lines() {
+        let b = SimBridge::new(42, 3).with_demo_reputation();
+        assert!(!b.reputation_lines().is_empty());
+        assert_eq!(b.world.factions.iter().count(), 3);
+        assert!(
+            b.reputation_lines()
+                .iter()
+                .any(|l| l.contains("Орион-Верфь"))
+        );
+        // Время, агенты и корабли не затронуты.
+        assert_eq!(b.world.time.tick, 0);
+        assert_eq!(b.world.agents.len(), 3);
+        assert_eq!(b.world.ships.len(), 3);
+    }
+
+    #[test]
+    fn with_demo_reputation_is_deterministic() {
+        let a = SimBridge::new(42, 5).with_demo_reputation();
+        let b = SimBridge::new(42, 5).with_demo_reputation();
+        assert_eq!(a.reputation_lines(), b.reputation_lines());
+        for value in a.world.reputation.values() {
+            assert!((-100..=100).contains(value));
+        }
+    }
+
+    #[test]
+    fn new_does_not_add_demo_reputation() {
+        let b = SimBridge::new(42, 3);
+        assert!(b.reputation_lines().is_empty());
+        assert_eq!(b.world.factions.iter().count(), 0);
+    }
+
+    #[test]
+    fn demo_cycle_changes_reputation() {
+        let mut b = SimBridge::new(42, 3).with_demo_reputation();
+        let before = b.reputation_lines();
+        b.demo_cycle_reputation();
+        let after = b.reputation_lines();
+        assert_ne!(before, after);
+        let mut c = SimBridge::new(42, 3).with_demo_reputation();
+        c.demo_cycle_reputation();
+        assert_eq!(after, c.reputation_lines());
+        for value in b.world.reputation.values() {
+            assert!((-100..=100).contains(value));
+        }
     }
 }
