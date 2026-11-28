@@ -3,8 +3,8 @@
 > Чек-листы: `- [x]` — критерий выполнен, `- [~]` — частично (каркас),
 > `- [ ]` — отложено.
 > Числа тестов — на момент составления документа (проверено командой
-> `grep -c '#\[test\]' crates/*/src/*.rs`): `sim_core` **214**, `narrative`
-> 8, `client` 34, всего **256**.
+> `grep -c '#\[test\]' crates/*/src/*.rs`): `sim_core` **222**, `narrative`
+> 8, `client` 34, всего **264**.
 
 ## 1. Общие критерии MVP
 
@@ -12,7 +12,7 @@
 - [x] `cargo clippy --workspace --all-targets -- -D warnings` проходит
   без замечаний.
 - [x] `cargo fmt --all -- --check` проходит.
-- [x] Все тесты зелёные: `cargo test --workspace` (256 тестов).
+- [x] Все тесты зелёные: `cargo test --workspace` (264 теста).
 - [x] Детерминизм: в коде `sim_core` нет `HashMap`/`HashSet`
   (RandomState), `thread_rng`, `SystemTime::now` (проверка поиском
   по `crates/sim_core/src`: совпадение только в поясняющем комментарии
@@ -104,12 +104,15 @@
   `adjust_reputation`, `set_reputation`, событие `ReputationChanged`,
   диапазон −100..=100) (выполнено в PR #40).
 - [x] Налоги: `TaxPolicy`, `TaxKind`, казна `treasury`, `collect_tax`,
-  событие `TaxCollected`; счёт агента — `Agent::credits`. Без интеграции
-  с `run_production`/`run_market` (выполнено в PR #43).
-- [x] Формат сохранения: версия 3 (v1 и v2 отклоняются с
+  событие `TaxCollected`; счёт агента — `Agent::credits` (выполнено в
+  PR #43). С интеграцией (PR #46): налог на производство удерживается
+  после `ProductionCompleted` (база — выпуск по последней цене рынка),
+  налог на торговлю — с продавца после `TradeExecuted` (`submit_order_for`
+  запоминает владельца ордера).
+- [x] Формат сохранения: версия 4 (v1–v3 отклоняются с
   `UnsupportedVersion`).
-- [x] Тесты: не меньше 48 (сейчас 48: 26 в PR #27, 8 в PR #33, 7 в
-  PR #40 и 7 в PR #43).
+- [x] Тесты: не меньше 56 (26 в PR #27, 8 в PR #33, 7 в PR #40, 7 в
+  PR #43 и 8 в PR #46).
 
 ## 11. Документация
 
