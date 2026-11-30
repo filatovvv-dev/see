@@ -43,18 +43,20 @@ pub fn setup_ui(mut commands: Commands, asset_server: Res<AssetServer>) {
     ));
 }
 
-/// Обновляет текст: тик, агенты, скорость, пауза, последние события,
+/// Обновляет текст: тик, агенты, скорость, пауза, казна, налог, события,
 /// репутация и последняя сцена.
 pub fn update_ui(sim: Res<SimResource>, mut query: Query<&mut Text, With<InfoText>>) {
     let bridge = &sim.0;
     let events = bridge.recent_events(SHOWN_EVENTS);
     let skip = events.len().saturating_sub(SHOWN_EVENTS);
     let mut text = format!(
-        "Тик: {}\nАгенты: {}\nСкорость: {:.1}\nПауза: {}\nСобытия:",
+        "Тик: {}\nАгенты: {}\nСкорость: {:.1}\nПауза: {}\n{}\n{}\nСобытия:",
         bridge.world.time.tick,
         bridge.world.agents.len(),
         bridge.speed,
         if bridge.paused { "да" } else { "нет" },
+        bridge.treasury_line(),
+        bridge.tax_policy_line(),
     );
     for event in events.into_iter().skip(skip) {
         text.push_str(&format!("\n  {event:?}"));
