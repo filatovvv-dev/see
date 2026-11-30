@@ -3,9 +3,9 @@
 SEE — однопользовательская оффлайн космическая sandbox-RPG для Windows:
 симулятор экономики и политики, в котором живут разумные.
 
-**Стек:** Rust (workspace, Edition 2024), Bevy 0.15 и `bevy_ecs`, `serde`,
-`serde_json`, `thiserror`, `tracing`, `rand` 0.8 и `rand_chacha`, `tokio`,
-`reqwest`.
+**Стек:** Rust (workspace, Edition 2024), Bevy 0.15, `serde`,
+`serde_json`, `rand` 0.8 и `rand_chacha`. Зависимости для реального
+LLM-клиента (`tokio`, `reqwest`) будут добавлены вместе с ним.
 
 ## Статус
 
