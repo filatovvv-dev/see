@@ -11,7 +11,7 @@ use narrative::llm_adapter::MockLlmClient;
 use sim_core::character::FactionId;
 use sim_core::entities::{Agent, AgentId, Cargo, Ship, ShipId, SystemId};
 use sim_core::factions::{Faction, FactionKind};
-use sim_core::world::{World, WorldEvent};
+use sim_core::world::{TaxPolicy, World, WorldEvent};
 
 /// Тиков в секунду реального времени (при `speed = 1.0`).
 pub const TICKS_PER_SECOND: f32 = 1.0;
@@ -61,6 +61,9 @@ const PLANET_PALETTE: [[f32; 4]; 3] = [
     [0.75, 0.50, 0.50, 1.0],
 ];
 
+/// Ставки налога (в процентах), между которыми переключает клавиша T.
+const TAX_RATE_CYCLE: [u32; 5] = [0, 5, 10, 15, 20];
+
 /// Демо-фракции (имена из `lore-bible.md`, раздел 3): идентификатор, имя, вид.
 const DEMO_FACTIONS: [(u64, &str, FactionKind); 3] = [
     (1, "Орион-Верфь", FactionKind::Corporation),
@@ -96,6 +99,16 @@ pub struct SystemPosition {
     pub x: f32,
     /// Координата Y.
     pub y: f32,
+}
+
+/// Процент из базисных пунктов: целое число, если делится без остатка,
+/// иначе с двумя знаками.
+fn percent_text(bps: u16) -> String {
+    if bps.is_multiple_of(100) {
+        (bps / 100).to_string()
+    } else {
+        format!("{:.2}", f32::from(bps) / 100.0)
+    }
 }
 
 /// Цвет системы (RGBA) по `SystemId`: палитра из 6 цветов.
@@ -365,6 +378,45 @@ impl SimBridge {
                     .adjust_reputation(agent, FactionId(*faction_id), delta as i32);
             }
         }
+    }
+
+    /// Строка казны для UI: `Казна: N cr`.
+    pub fn treasury_line(&self) -> String {
+        format!("Казна: {} cr", self.world.treasury)
+    }
+
+    /// Строка налоговой политики для UI: `Налог: произв. P%, торг. T%`;
+    /// при нулевой политике — `Налог: выкл (0%)`.
+    pub fn tax_policy_line(&self) -> String {
+        let policy = self.world.tax_policy;
+        if policy.business_tax_bps == 0 && policy.trade_tax_bps == 0 {
+            return "Налог: выкл (0%)".to_string();
+        }
+        format!(
+            "Налог: произв. {}%, торг. {}%",
+            percent_text(policy.business_tax_bps),
+            percent_text(policy.trade_tax_bps)
+        )
+    }
+
+    /// Циклически переключает ставку налога по списку 0, 5, 10, 15, 20 (%)
+    /// одновременно для производства и торговли и возвращает новую ставку
+    /// в процентах. Если текущая ставка не из списка, цикл начинается с 0.
+    pub fn cycle_tax_rate(&mut self) -> u32 {
+        let current = u32::from(self.world.tax_policy.business_tax_bps);
+        let next = TAX_RATE_CYCLE
+            .iter()
+            .position(|&pct| pct * 100 == current)
+            .map_or(TAX_RATE_CYCLE[0], |i| {
+                TAX_RATE_CYCLE[(i + 1) % TAX_RATE_CYCLE.len()]
+            });
+        // Максимум 20% = 2000 базисных пунктов, в `u16` помещается.
+        let bps = u16::try_from(next * 100).unwrap_or(0);
+        self.world.set_tax_policy(TaxPolicy {
+            business_tax_bps: bps,
+            trade_tax_bps: bps,
+        });
+        next
     }
 
     /// Строки репутации для UI: для каждого агента и фракции с ненулевой
@@ -759,5 +811,58 @@ mod tests {
         for value in b.world.reputation.values() {
             assert!((-100..=100).contains(value));
         }
+    }
+
+    #[test]
+    fn treasury_line_default() {
+        let line = SimBridge::new(42, 0).treasury_line();
+        assert_eq!(line, "Казна: 0 cr");
+    }
+
+    #[test]
+    fn treasury_line_reflects_treasury() {
+        let mut b = SimBridge::new(42, 1);
+        b.world.set_tax_policy(TaxPolicy {
+            business_tax_bps: 1000,
+            trade_tax_bps: 0,
+        });
+        b.world.set_credits(AgentId(0), 1000);
+        b.world
+            .collect_tax(AgentId(0), sim_core::world::TaxKind::Production, 500);
+        assert_eq!(b.treasury_line(), "Казна: 50 cr");
+    }
+
+    #[test]
+    fn tax_policy_line_default_off() {
+        assert_eq!(SimBridge::new(42, 0).tax_policy_line(), "Налог: выкл (0%)");
+    }
+
+    #[test]
+    fn cycle_tax_rate_is_deterministic() {
+        let mut a = SimBridge::new(42, 1);
+        let mut b = SimBridge::new(42, 1);
+        let mut seen = Vec::new();
+        for _ in 0..5 {
+            seen.push(a.cycle_tax_rate());
+            b.cycle_tax_rate();
+            assert_eq!(a.tax_policy_line(), b.tax_policy_line());
+        }
+        assert_eq!(seen, vec![5, 10, 15, 20, 0]);
+        // После 5 вызовов ставка вернулась к исходной (выкл).
+        assert_eq!(a.tax_policy_line(), "Налог: выкл (0%)");
+    }
+
+    #[test]
+    fn tax_policy_line_shows_both_rates() {
+        let mut b = SimBridge::new(42, 0);
+        b.cycle_tax_rate();
+        assert_eq!(b.tax_policy_line(), "Налог: произв. 5%, торг. 5%");
+        b.world.set_tax_policy(TaxPolicy {
+            business_tax_bps: 250,
+            trade_tax_bps: 0,
+        });
+        assert_eq!(b.tax_policy_line(), "Налог: произв. 2.50%, торг. 0%");
+        // Ставка вне списка: цикл начинается с 0.
+        assert_eq!(b.cycle_tax_rate(), 0);
     }
 }

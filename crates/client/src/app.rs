@@ -52,7 +52,7 @@ fn sim_update(time: Res<Time>, mut sim: ResMut<SimResource>) {
 }
 
 /// Клавиши: Space — пауза, Up/Down — скорость, F5 — сохранить, F9 — загрузить,
-/// G — сгенерировать сцену, R — пересчитать демо-репутацию, Esc — выход.
+/// G — сгенерировать сцену, R — пересчитать демо-репутацию, T — цикл ставки налога, Esc — выход.
 fn keyboard_input(
     keys: Res<ButtonInput<KeyCode>>,
     mut sim: ResMut<SimResource>,
@@ -95,6 +95,10 @@ fn keyboard_input(
     if keys.just_pressed(KeyCode::KeyR) {
         sim.0.demo_cycle_reputation();
         info!("Демо-репутация пересчитана");
+    }
+    if keys.just_pressed(KeyCode::KeyT) {
+        let rate = sim.0.cycle_tax_rate();
+        info!("Ставка налога: {rate}%");
     }
     if keys.just_pressed(KeyCode::Escape) {
         exit.send(AppExit::Success);
