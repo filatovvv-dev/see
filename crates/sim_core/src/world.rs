@@ -159,6 +159,14 @@ pub enum WorldError {
     MarketNotFound(SystemId),
     /// Ошибка рынка.
     MarketError(MarketError),
+    /// Ордер с таким идентификатором уже существует на рынке системы
+    /// (в книге или среди запомненных владельцев ордеров).
+    OrderIdConflict {
+        /// Система, в которой выставляется ордер.
+        system: SystemId,
+        /// Конфликтующий идентификатор ордера.
+        order_id: u64,
+    },
     /// Ошибка сериализации при сохранении.
     SerializeError(String),
     /// Ошибка десериализации при загрузке.
@@ -184,6 +192,11 @@ impl fmt::Display for WorldError {
             }
             WorldError::MarketNotFound(id) => write!(f, "рынок в системе {} не найден", id.0),
             WorldError::MarketError(e) => write!(f, "ошибка рынка: {e}"),
+            WorldError::OrderIdConflict { system, order_id } => write!(
+                f,
+                "ордер {order_id} уже существует на рынке системы {}",
+                system.0
+            ),
             WorldError::SerializeError(msg) => write!(f, "ошибка сохранения: {msg}"),
             WorldError::DeserializeError(msg) => write!(f, "ошибка загрузки: {msg}"),
             WorldError::UnsupportedVersion { found, expected } => write!(
@@ -406,16 +419,21 @@ impl World {
         self.markets.entry(system).or_default();
     }
 
-    /// Выставляет ордер на рынке системы.
+    /// Выставляет анонимный ордер на рынке системы.
+    ///
+    /// Если ордер с таким идентификатором уже есть в книге или у него
+    /// запомнен владелец, возвращает [`WorldError::OrderIdConflict`];
+    /// записи `order_owners` при этом не меняются никогда.
     pub fn submit_order(&mut self, system: SystemId, order: MarketOrder) -> Result<(), WorldError> {
         let market = self
             .markets
             .get_mut(&system)
             .ok_or(WorldError::MarketNotFound(system))?;
+        let order_id = order.order_id;
+        if self.order_owners.contains_key(&(system, order_id)) || market.contains_order(order_id) {
+            return Err(WorldError::OrderIdConflict { system, order_id });
+        }
         market.place_order(order)?;
-        // Анонимный ордер не должен наследовать владельца прежнего ордера с
-        // тем же идентификатором.
-        self.order_owners.remove(&(system, order.order_id));
         Ok(())
     }
 
@@ -423,7 +441,8 @@ impl World {
     ///
     /// Владелец запоминается, чтобы с продавца можно было удержать налог на
     /// торговлю при исполнении сделки. Идентификатор ордера должен быть
-    /// уникален в пределах рынка.
+    /// уникален в пределах рынка, иначе [`WorldError::OrderIdConflict`].
+    /// Владелец записывается только после успешного размещения ордера.
     pub fn submit_order_for(
         &mut self,
         agent: AgentId,
@@ -727,6 +746,14 @@ impl World {
                 self.collect_tax(seller, TaxKind::Trade, gross);
             }
         }
+        // Полностью исполненные ордера уходят из книги — забываем и их
+        // владельцев; частично исполненные остаются.
+        let markets = &self.markets;
+        self.order_owners.retain(|&(system, order_id), _| {
+            markets
+                .get(&system)
+                .is_some_and(|m| m.contains_order(order_id))
+        });
     }
 
     /// Истекает просроченные контракты и пишет событие по каждому.
@@ -1624,26 +1651,118 @@ mod tests {
         );
     }
 
+    fn ord(id: u64, price: u64, qty: u64, is_buy: bool) -> MarketOrder {
+        MarketOrder {
+            order_id: id,
+            item: ItemId(7),
+            price,
+            quantity: qty,
+            is_buy,
+        }
+    }
+
     #[test]
-    fn submit_order_for_unknown_agent_fails_and_anonymous_clears_owner() {
+    fn submit_order_for_unknown_agent_fails() {
         let mut w = World::new(1);
         w.create_market(SystemId(1));
-        let order = MarketOrder {
-            order_id: 1,
-            item: ItemId(1),
-            price: 10,
-            quantity: 1,
-            is_buy: false,
-        };
         assert_eq!(
-            w.submit_order_for(AgentId(5), SystemId(1), order),
+            w.submit_order_for(AgentId(5), SystemId(1), ord(1, 10, 1, false)),
             Err(WorldError::AgentNotFound(AgentId(5)))
         );
-        let id = w.spawn_agent(agent());
-        w.submit_order_for(id, SystemId(1), order).unwrap();
-        assert_eq!(w.order_owners.get(&(SystemId(1), 1)), Some(&id));
-        w.submit_order(SystemId(1), order).unwrap();
         assert!(w.order_owners.is_empty());
+    }
+
+    #[test]
+    fn duplicate_order_id_is_rejected() {
+        let mut w = World::new(1);
+        let seller = w.spawn_agent(agent());
+        let other = w.spawn_agent(agent());
+        let buyer = w.spawn_agent(agent());
+        w.create_market(SystemId(1));
+        w.set_tax_policy(TaxPolicy {
+            business_tax_bps: 0,
+            trade_tax_bps: 1000,
+        });
+        w.submit_order_for(seller, SystemId(1), ord(42, 10, 10, false))
+            .unwrap();
+        assert_eq!(
+            w.submit_order_for(other, SystemId(1), ord(42, 5, 1, false)),
+            Err(WorldError::OrderIdConflict {
+                system: SystemId(1),
+                order_id: 42
+            })
+        );
+        assert_eq!(w.order_owners.get(&(SystemId(1), 42)), Some(&seller));
+        w.submit_order_for(buyer, SystemId(1), ord(43, 10, 10, true))
+            .unwrap();
+        w.tick();
+        assert_eq!(w.treasury, 10);
+        assert_eq!(w.credits_of(seller), 100 - 10);
+    }
+
+    #[test]
+    fn anonymous_order_does_not_steal_owner() {
+        let mut w = World::new(1);
+        let seller = w.spawn_agent(agent());
+        w.create_market(SystemId(1));
+        w.set_tax_policy(TaxPolicy {
+            business_tax_bps: 0,
+            trade_tax_bps: 1000,
+        });
+        w.submit_order_for(seller, SystemId(1), ord(42, 10, 10, false))
+            .unwrap();
+        assert_eq!(
+            w.submit_order(SystemId(1), ord(42, 10, 10, false)),
+            Err(WorldError::OrderIdConflict {
+                system: SystemId(1),
+                order_id: 42
+            })
+        );
+        assert_eq!(w.order_owners.get(&(SystemId(1), 42)), Some(&seller));
+        w.submit_order(SystemId(1), ord(43, 10, 10, true)).unwrap();
+        w.tick();
+        assert_eq!(w.treasury, 10);
+        assert_eq!(w.credits_of(seller), 90);
+    }
+
+    #[test]
+    fn order_owners_cleared_after_full_fill() {
+        let mut w = World::new(1);
+        let seller = w.spawn_agent(agent());
+        w.create_market(SystemId(1));
+        w.submit_order_for(seller, SystemId(1), ord(1, 10, 5, false))
+            .unwrap();
+        w.submit_order(SystemId(1), ord(2, 10, 5, true)).unwrap();
+        w.tick();
+        assert!(w.order_owners.is_empty());
+        w.submit_order_for(seller, SystemId(1), ord(1, 10, 5, false))
+            .unwrap();
+        assert_eq!(w.order_owners.get(&(SystemId(1), 1)), Some(&seller));
+    }
+
+    #[test]
+    fn order_owners_kept_after_partial_fill() {
+        let mut w = World::new(1);
+        let seller = w.spawn_agent(agent());
+        w.create_market(SystemId(1));
+        w.submit_order_for(seller, SystemId(1), ord(1, 10, 10, false))
+            .unwrap();
+        w.submit_order(SystemId(1), ord(2, 10, 4, true)).unwrap();
+        w.tick();
+        assert_eq!(w.order_owners.get(&(SystemId(1), 1)), Some(&seller));
+    }
+
+    #[test]
+    fn snapshot_has_no_stale_owner() {
+        let mut w = World::new(1);
+        let seller = w.spawn_agent(agent());
+        w.create_market(SystemId(1));
+        w.submit_order_for(seller, SystemId(1), ord(9, 10, 5, false))
+            .unwrap();
+        w.submit_order(SystemId(1), ord(10, 10, 5, true)).unwrap();
+        w.tick();
+        let snap: WorldSnapshot = serde_json::from_str(&w.save_to_string().unwrap()).unwrap();
+        assert!(snap.order_owners.is_empty());
     }
 
     #[test]
