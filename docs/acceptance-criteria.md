@@ -161,18 +161,10 @@
   Пакт» и «Гильдия Свободных Торговцев» временно классифицированы как
   `Movement`, «Орион-Верфь» — как `Corporation`. Переклассифицировать
   при расширении enum.
-- [ ] `Cargo.lock` в коммите — техдолг перед релизом (сейчас файл в
-  `.gitignore`).
-- [ ] **`unused_dependencies` в stub-крейтах.** `client`, `narrative`,
-  `shared` и `sim_core` генерируют предупреждения `unused_dependencies`
-  (cargo-lint `cargo::unused_dependencies`, не rustc). На CI (stable,
-  rustc 1.100.0) шаг `cargo clippy --workspace --all-targets` даёт 10
-  предупреждений (`client` 3, `narrative` 2, `shared` 3, `sim_core` 2),
-  шаг `cargo test --workspace --exclude client` — 8 (`narrative` 2,
-  `shared` 3, `sim_core` 3, включая `rand`). Ожидаемо до post-MVP, когда
-  крейты начнут использовать зависимости. CI зелёный: предупреждения не
-  валят сборку. Решение: либо `[workspace.lints.cargo]
-  unused_dependencies = "allow"` в `Cargo.toml` (плюс `[lints]
-  workspace = true` в каждом крейте; отдельный PR, CODEOWNERS), либо
-  оставить как есть до post-MVP. Локальный cargo 1.97 этих
-  предупреждений не показывает, настройка `allow` не проверялась.
+- [x] `Cargo.lock` в коммите — решено (PR #53): файл убран из
+  `.gitignore` и закоммичен.
+- [x] **`unused_dependencies`** — решено (PR #52). Неиспользуемые
+  зависимости удалены из `Cargo.toml` крейтов и `[workspace.dependencies]`;
+  на CI (stable, rustc 1.100.1) предупреждений `cargo::unused_dependencies`
+  и `cargo::unused_workspace_dependencies` нет, `[workspace.lints]` не
+  понадобился. `tokio` и `reqwest` вернутся вместе с реальным LLM-клиентом.
