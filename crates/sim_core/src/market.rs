@@ -16,12 +16,15 @@ use crate::entities::{ItemId, MarketOrder};
 pub enum MarketError {
     /// Количество в ордере равно нулю.
     ZeroQuantity,
+    /// Ордер с таким идентификатором уже есть в книге.
+    DuplicateOrderId(u64),
 }
 
 impl fmt::Display for MarketError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             MarketError::ZeroQuantity => write!(f, "order quantity must be greater than zero"),
+            MarketError::DuplicateOrderId(id) => write!(f, "order id {id} is already in the book"),
         }
     }
 }
@@ -59,13 +62,23 @@ impl Market {
         }
     }
 
+    /// Возвращает `true`, если в книге (покупки или продажи) есть ордер
+    /// с идентификатором `order_id`.
+    pub fn contains_order(&self, order_id: u64) -> bool {
+        self.orders.iter().any(|o| o.order_id == order_id)
+    }
+
     /// Размещает ордер в книге.
     ///
-    /// Возвращает [`MarketError::ZeroQuantity`], если `quantity == 0`.
-    /// Нулевая цена допустима (бесплатная раздача).
+    /// Возвращает [`MarketError::ZeroQuantity`], если `quantity == 0`, и
+    /// [`MarketError::DuplicateOrderId`], если ордер с таким `order_id`
+    /// уже лежит в книге. Нулевая цена допустима (бесплатная раздача).
     pub fn place_order(&mut self, order: MarketOrder) -> Result<(), MarketError> {
         if order.quantity == 0 {
             return Err(MarketError::ZeroQuantity);
+        }
+        if self.contains_order(order.order_id) {
+            return Err(MarketError::DuplicateOrderId(order.order_id));
         }
         self.orders.push(order);
         Ok(())
@@ -351,5 +364,35 @@ mod tests {
             MarketError::ZeroQuantity.to_string(),
             "order quantity must be greater than zero"
         );
+    }
+
+    #[test]
+    fn duplicate_order_id_rejected_and_contains_order_tracks_fill() {
+        let mut m = Market::new();
+        let sell = MarketOrder {
+            order_id: 1,
+            item: ITEM,
+            price: 10,
+            quantity: 2,
+            is_buy: false,
+        };
+        m.place_order(sell).unwrap();
+        assert!(m.contains_order(1));
+        assert_eq!(
+            m.place_order(MarketOrder {
+                is_buy: true,
+                ..sell
+            }),
+            Err(MarketError::DuplicateOrderId(1))
+        );
+        m.place_order(MarketOrder {
+            order_id: 2,
+            is_buy: true,
+            ..sell
+        })
+        .unwrap();
+        m.match_orders();
+        assert!(!m.contains_order(1));
+        assert!(!m.contains_order(2));
     }
 }
