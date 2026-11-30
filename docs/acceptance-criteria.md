@@ -3,8 +3,8 @@
 > Чек-листы: `- [x]` — критерий выполнен, `- [~]` — частично (каркас),
 > `- [ ]` — отложено.
 > Числа тестов — на момент составления документа (проверено командой
-> `grep -c '#\[test\]' crates/*/src/*.rs`): `sim_core` **222**, `narrative`
-> 8, `client` 39, всего **269**.
+> `grep -c '#\[test\]' crates/*/src/*.rs`): `sim_core` **228**, `narrative`
+> 8, `client` 39, всего **275**.
 
 ## 1. Общие критерии MVP
 
@@ -12,7 +12,7 @@
 - [x] `cargo clippy --workspace --all-targets -- -D warnings` проходит
   без замечаний.
 - [x] `cargo fmt --all -- --check` проходит.
-- [x] Все тесты зелёные: `cargo test --workspace` (269 тестов).
+- [x] Все тесты зелёные: `cargo test --workspace` (275 тестов).
 - [x] Детерминизм: в коде `sim_core` нет `HashMap`/`HashSet`
   (RandomState), `thread_rng`, `SystemTime::now` (проверка поиском
   по `crates/sim_core/src`: совпадение только в поясняющем комментарии
@@ -109,10 +109,15 @@
   после `ProductionCompleted` (база — выпуск по последней цене рынка),
   налог на торговлю — с продавца после `TradeExecuted` (`submit_order_for`
   запоминает владельца ордера).
+- [x] `Market::place_order` отклоняет дубликаты `order_id`
+  (`MarketError::DuplicateOrderId`), `WorldError::OrderIdConflict` — для
+  конфликтов через `submit_order*` (PR #50). Анонимный `submit_order` не
+  меняет `order_owners`; записи полностью исполненных ордеров удаляются
+  в `run_market`.
 - [x] Формат сохранения: версия 4 (v1–v3 отклоняются с
   `UnsupportedVersion`).
-- [x] Тесты: не меньше 56 (26 в PR #27, 8 в PR #33, 7 в PR #40, 7 в
-  PR #43 и 8 в PR #46).
+- [x] Тесты: не меньше 61 (26 в PR #27, 8 в PR #33, 7 в PR #40, 7 в
+  PR #43, 8 в PR #46 и 5 в PR #50).
 
 ## 11. Документация
 
